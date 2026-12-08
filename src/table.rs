@@ -17,7 +17,11 @@ impl Table {
         if bytes.len() != PAGE_SIZE || bytes[1] != 1 {
             return Err(invalid("invalid root page"));
         }
-        let leaf = Leaf::decode(bytes)?;
+        let mut leaf = Leaf::decode(bytes)?;
+        leaf.rows.sort_by_key(|r| r.id);
+        if leaf.rows.windows(2).any(|w| w[0].id == w[1].id) {
+            return Err(invalid("duplicate key in database"));
+        }
         if leaf.next != 0 {
             return Err(invalid("invalid leaf link"));
         }
@@ -29,10 +33,22 @@ impl Table {
     }
 
     pub fn insert(&mut self, row: Row) -> Result<(), &'static str> {
+        let pos = match self.leaf.rows.binary_search_by_key(&row.id, |r| r.id) {
+            Ok(_) => return Err("Error: Duplicate key."),
+            Err(pos) => pos,
+        };
         if self.leaf.rows.len() == LEAF_LIMIT {
             return Err("Error: Table full.");
         }
-        self.leaf.rows.push(row);
+        self.leaf.rows.insert(pos, row);
+        Ok(())
+    }
+
+    pub fn print_tree(&self, out: &mut impl io::Write) -> io::Result<()> {
+        writeln!(out, "- leaf (size {})", self.leaf.rows.len())?;
+        for row in &self.leaf.rows {
+            writeln!(out, "  - {}", row.id)?;
+        }
         Ok(())
     }
 

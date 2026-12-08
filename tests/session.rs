@@ -41,3 +41,16 @@ fn reopen_after_exit_and_eof() {
         "db > (7, Ada, ada@example.org)\nExecuted.\ndb > "
     );
 }
+
+#[test]
+fn keys_are_unique_and_ordered() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = session(
+        &dir.path().join("table"),
+        "insert 9 nine n\ninsert 0 zero z\ninsert 9 repeated r\n.btree\nselect\n.constants\n",
+    );
+    assert!(out.contains("Error: Duplicate key."));
+    assert!(out.contains("Tree:\n- leaf (size 2)\n  - 0\n  - 9\n"));
+    assert!(out.contains("(0, zero, z)\n(9, nine, n)\nExecuted."));
+    assert!(out.contains("LEAF_NODE_MAX_CELLS: 13"));
+}
