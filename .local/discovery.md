@@ -44,3 +44,16 @@ Stride 53 starts with 20 ascending even IDs (0, 106, …, 2014) before wrapping 
 Both monotonic runs filled 73 leaves with 13 rows each. At four children per branch, those leaves need at least 19 parents, then 5 grandparents, then 2 branches under 1 root. The measured tree meets that minimum of 27 internal pages. The next insert needs a 74th leaf and would exceed the 100-data-page cap. The hypothesized 81 leaves would need 21 + 6 + 2 + 1 = 30 internal pages, or 111 data pages in total.
 
 Stride 53 again reached its first refusal with 99 pages. Odd backfill used the remaining page and brought the total to 923 rows. In each workload, reopening validated the tree and an ordered scan matched every accepted key.
+
+## v3.2.1 — unary-branch load safety
+
+Quickbalance cascades create the new shape: when a rightmost branch split pushes a fifth child up, the new right sibling owns exactly one child and zero keys. Descending cascades mirror this on the left edge. The shape is transient in count — a later leaf split under a unary branch gives it a key — but at the 949-row pack point two unary branches persist on disk, so the loader must treat them as a first-class input.
+
+The decoder derives a branch's child count from its key count: n keys mean n slot children plus the rightmost pointer. Tests now pin the adversarial cases around that rule:
+
+- A zero-key branch whose dead slot area carries two extra child pointers loads only as unary; the pages those pointers reference fail the reachability check (`unreachable page`).
+- A one-key branch storing a hidden third pointer in the next slot is rejected the same way, and an out-of-range child reference fails with `invalid child reference`.
+- A zero-key root never reaches the tree walk: the decoder rejects it as `invalid branch size`. The write path cannot produce one either — a fresh root is only created with two children, verified against the persisted root page of the packed tree.
+- A genuine unary branch produced by 949 ascending inserts reopens, scans back all 949 rows in order, and shows both unary branches in `.btree`.
+
+The byte-flip probe took the persisted unary branch page (page 89 of the packed file) and flipped one bit at each of the first 128 byte offsets, twice per offset: once raw, where all 128 flips die at the per-page checksum, and once re-sealed with a valid CRC32C so the mutation reaches the decoder. Of the 128 resealed flips, 14 were rejected cleanly and 114 still loaded — those landed in slot bytes the decoder ignores for a zero-key branch. Total: 256 probes, 0 panics, 0 crashes, and every rejected file was left byte-identical on disk.

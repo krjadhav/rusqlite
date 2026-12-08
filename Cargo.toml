@@ -9,4 +9,5 @@ crc32c = "0.6.9"
 tempfile = "3.27.0"
 
 [dev-dependencies]
+crc32c = "0.6.9"
 proptest = "1.12.0"
