@@ -89,13 +89,17 @@ impl Table {
             Ok(_) => return Err("Error: Duplicate key."),
             Err(slot) => slot,
         };
-        if leaf.rows.len() == LEAF_LIMIT
-            && let Some(&(parent, _)) = path.last()
-            && let Node::Branch(b) = &self.nodes[parent]
-            && b.children.len() == CHILD_LIMIT
-        {
-            return Err("Error: Table full.");
+        if leaf.rows.len() == LEAF_LIMIT {
+            // Reserve an entire split cascade before modifying any node.
+            let full_parents = path.iter().rev().take_while(|&&(parent, _)| {
+                matches!(&self.nodes[parent], Node::Branch(b) if b.children.len() == CHILD_LIMIT)
+            }).count();
+            let new_root = usize::from(full_parents == path.len());
+            if self.nodes.len() + 1 + full_parents + new_root > PAGE_LIMIT {
+                return Err("Error: Table full.");
+            }
         }
+        let right_id = self.nodes.len();
         let Node::Leaf(leaf) = &mut self.nodes[id] else {
             unreachable!()
         };
@@ -106,11 +110,7 @@ impl Table {
                 rows: leaf.rows.split_off(leaf.rows.len() / 2),
                 next: leaf.next,
             };
-            let right_id = self.nodes.len();
-            let Node::Leaf(left) = &mut self.nodes[id] else {
-                unreachable!()
-            };
-            left.next = right_id as u32;
+            leaf.next = right_id as u32;
             self.nodes.push(Node::Leaf(right));
             sibling = Some(right_id);
         }
@@ -121,6 +121,14 @@ impl Table {
             let mut children = std::mem::take(&mut b.children);
             if let Some(right) = sibling.take() {
                 children.insert(slot + 1, right);
+            }
+            if children.len() > CHILD_LIMIT {
+                // Bisect the original branch. Keep the new sibling on the
+                // same side as the child whose split produced it.
+                let middle = CHILD_LIMIT / 2;
+                let right = children.split_off(middle + usize::from(slot < middle));
+                sibling = Some(self.nodes.len());
+                self.nodes.push(self.branch(right));
             }
             self.nodes[parent] = self.branch(children);
         }

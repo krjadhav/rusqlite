@@ -67,3 +67,42 @@ fn scans_across_leaf_splits_after_reopen() {
     assert!(out.contains(&scan));
     assert!(out.contains("- internal (size 3)"));
 }
+
+#[test]
+fn recursive_splits_survive_reopen_and_later_inserts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tree");
+    // Multiplication by 53 permutes all residues modulo the prime 401.
+    for batch in 0..4 {
+        let commands: String = (batch * 100..(batch + 1) * 100)
+            .map(|i| format!("insert {} row{i} e\n", i * 53 % 401))
+            .collect();
+        assert_eq!(session(&path, &commands).matches("Executed.").count(), 100);
+    }
+    let mut expected: Vec<_> = (0..400).map(|i| (i * 53 % 401, i)).collect();
+    expected.sort_unstable();
+    let rows: String = expected
+        .iter()
+        .map(|(key, i)| format!("({key}, row{i}, e)\n"))
+        .collect();
+    assert_eq!(
+        session(&path, "select\n"),
+        format!("db > {rows}Executed.\ndb > ")
+    );
+}
+
+#[test]
+fn rejected_split_preserves_existing_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tree");
+    let inserts: String = (0..1500).map(|i| format!("insert {i} u e\n")).collect();
+    let out = session(&path, &inserts);
+    let accepted = out.matches("Executed.").count();
+    assert!(accepted > 100 && accepted < 1500);
+    assert_eq!(out.matches("Error: Table full.").count(), 1500 - accepted);
+    let rows: String = (0..accepted).map(|i| format!("({i}, u, e)\n")).collect();
+    assert_eq!(
+        session(&path, "select\n"),
+        format!("db > {rows}Executed.\ndb > ")
+    );
+}
