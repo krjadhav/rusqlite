@@ -57,3 +57,19 @@ The decoder derives a branch's child count from its key count: n keys mean n slo
 - A genuine unary branch produced by 949 ascending inserts reopens, scans back all 949 rows in order, and shows both unary branches in `.btree`.
 
 The byte-flip probe took the persisted unary branch page (page 89 of the packed file) and flipped one bit at each of the first 128 byte offsets, twice per offset: once raw, where all 128 flips die at the per-page checksum, and once re-sealed with a valid CRC32C so the mutation reaches the decoder. Of the 128 resealed flips, 14 were rejected cleanly and 114 still loaded — those landed in slot bytes the decoder ignores for a zero-key branch. Total: 256 probes, 0 panics, 0 crashes, and every rejected file was left byte-identical on disk.
+
+## v3.3.0 — SQLite differential
+
+I fed the same three workloads to real SQLite (rusqlite 0.31, bundled SQLite, 4,096-byte pages) under the same storage budget. Our engine caps a file at one header page plus 100 data pages; SQLite's page 1 doubles as the schema root, so the matching budget is `PRAGMA page_count <= 101`. Each run polls `page_count` after every insert and un-counts the insert that first exceeds the cap. The first 1,009 keys replay the identical sequences from `full_table_can_fill_other_leaves` (same `u`/`e` payloads); since SQLite never came close to the budget on them, each run then extends the same pattern over successive 2,018-wide key bands until the budget bites.
+
+| Workload | Our first refusal | SQLite rows at ≤101 pages | Δ | Likely driver |
+| --- | ---: | ---: | ---: | --- |
+| Ascending | 949 | 34,350 | +33,401 | Cell size: ~10-byte cells vs our fixed 293-byte cell |
+| Descending | 949 | 32,968 | +32,019 | Cell size, plus ~5% slack from `balance_nonroot` splits |
+| Stride 53 | 628 | 31,433 | +30,805 | Cell size, plus ~10% redistribution slack |
+
+The identical 1,009-key sequences use 5 SQLite pages. At the budget, SQLite's tree is flat: one internal root over 99–100 leaves, with 347–365 rows in the fullest leaf against our 13. Fill factor, measured by `dbstat` as used bytes over page bytes across leaves: 99.8% ascending, 94.8% descending, 90.3% stride 53. Our slot fill at first refusal is 100% (73 × 13) on both monotonic runs and 69% (628 of 70 × 13) on stride 53.
+
+Two readings. On capacity the comparison is not close and cannot be: the fixed 293-byte cell caps every leaf at 13 rows, so SQLite holds roughly 28× more of these rows in the same 100 pages regardless of balance logic. On balance logic the picture is mixed. SQLite's append fast path reaches 99.8% byte fill on ascending, matching our 100% slot fill; on descending its generic `balance_nonroot` leaves ~5% slack where our descending quickbalance packs leaves completely; on scattered inserts SQLite redistributes across neighbours and still keeps 90% byte fill where our quickbalance strands 31% of leaf slots. The capacity gap is a format decision, not a balancing one; the stride gap is the one place both effects stack against us.
+
+Reproduce with `cargo test --locked differential -- --nocapture`. The test runs on every build (0.2 s) and asserts the invariants: the identical 1,009 rows always fit, SQLite accepts strictly more rows than our first refusal on every workload, and the budget cap holds.
