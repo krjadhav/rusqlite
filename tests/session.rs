@@ -12,13 +12,11 @@ fn session(path: &Path, commands: &str) -> String {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(commands.as_bytes())
-        .unwrap();
-    let result = child.wait_with_output().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(move || input.write_all(commands.as_bytes()).unwrap());
+        child.wait_with_output().unwrap()
+    });
     assert!(
         result.status.success(),
         "{}",
@@ -105,4 +103,19 @@ fn rejected_split_preserves_existing_rows() {
         session(&path, "select\n"),
         format!("db > {rows}Executed.\ndb > ")
     );
+}
+
+#[test]
+fn malformed_file_is_rejected_without_overwriting_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tree");
+    for bytes in [vec![0; 17], vec![0xff; 4096]] {
+        std::fs::write(&path, &bytes).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_rusqlite"))
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
 }
