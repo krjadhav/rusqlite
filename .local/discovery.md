@@ -32,3 +32,15 @@ The measurements below stop at the first refused even ID. File size includes the
 | Prototype | Stride 53 | 628 | 70 | 29 | 409,600 | 295 |
 
 Stride 53 starts with 20 ascending even IDs (0, 106, …, 2014) before wrapping to 102. Insert 14 therefore splits the root leaf 13/1. At first refusal, the prototype had used 99 data pages. The remaining page could not accommodate that split cascade. Later backfill could use it, bringing the file to 413,696 bytes and the total to 923 rows, the same final count as v3.0.1. Backfill added the 71st leaf and filled all 71 leaves to 13 rows each.
+
+## v3.2.0 — quickbalance branches and descending edges
+
+| Workload | v3.1.0 rows at first refusal | v3.2.0 rows at first refusal | v3.2.0 leaves | v3.2.0 internal pages | Odd backfill |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ascending | 702 | 949 | 73 | 27 | 0 |
+| Descending | 384 | 949 | 73 | 27 | 0 |
+| Stride 53 | 628 | 628 | 70 | 29 | 295 |
+
+Both monotonic runs filled 73 leaves with 13 rows each. At four children per branch, those leaves need at least 19 parents, then 5 grandparents, then 2 branches under 1 root. The measured tree meets that minimum of 27 internal pages. The next insert needs a 74th leaf and would exceed the 100-data-page cap. The hypothesized 81 leaves would need 21 + 6 + 2 + 1 = 30 internal pages, or 111 data pages in total.
+
+Stride 53 again reached its first refusal with 99 pages. Odd backfill used the remaining page and brought the total to 923 rows. In each workload, reopening validated the tree and an ordered scan matched every accepted key.

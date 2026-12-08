@@ -5,6 +5,11 @@ pub struct Table {
     nodes: Vec<Node>,
 }
 
+enum Sibling {
+    Left(usize),
+    Right(usize),
+}
+
 impl Default for Table {
     fn default() -> Self {
         Self {
@@ -80,10 +85,12 @@ impl Table {
 
     pub fn insert(&mut self, row: Row) -> Result<(), &'static str> {
         let mut path = Vec::new();
+        let mut rightmost = true;
         let mut id = 0;
         while let Node::Branch(b) = &self.nodes[id] {
             let slot = b.keys.partition_point(|&key| key < row.id);
-            path.push((id, slot));
+            rightmost &= slot == b.keys.len();
+            path.push((id, slot, rightmost));
             id = b.children[slot];
         }
         let Node::Leaf(leaf) = &mut self.nodes[id] else {
@@ -95,7 +102,7 @@ impl Table {
         };
         if leaf.rows.len() == LEAF_LIMIT {
             // Reserve an entire split cascade before modifying any node.
-            let full_parents = path.iter().rev().take_while(|&&(parent, _)| {
+            let full_parents = path.iter().rev().take_while(|&&(parent, _, _)| {
                 matches!(&self.nodes[parent], Node::Branch(b) if b.children.len() == CHILD_LIMIT)
             }).count();
             let new_root = usize::from(full_parents == path.len());
@@ -103,50 +110,77 @@ impl Table {
                 return Err("Error: Table full.");
             }
         }
-        let right_id = self.nodes.len();
+        let sibling_id = self.nodes.len();
         let Node::Leaf(leaf) = &mut self.nodes[id] else {
             unreachable!()
         };
-        leaf.rows.insert(slot, row);
         let mut sibling = None;
-        if leaf.rows.len() > LEAF_LIMIT {
-            // The final leaf in tree order has no next sibling.
-            let split_at = if leaf.next == 0 && slot == LEAF_LIMIT {
-                LEAF_LIMIT
-            } else {
-                leaf.rows.len() / 2
-            };
-            let right = Leaf {
-                rows: leaf.rows.split_off(split_at),
-                next: leaf.next,
-            };
-            leaf.next = right_id as u32;
-            self.nodes.push(Node::Leaf(right));
-            sibling = Some(right_id);
+        if leaf.rows.len() == LEAF_LIMIT && slot == 0 && path.iter().all(|&(_, slot, _)| slot == 0)
+        {
+            // No predecessor link needs updating at the left edge. A root
+            // leaf moves past its new sibling when the root becomes a branch.
+            let next = if id == 0 { sibling_id + 1 } else { id };
+            self.nodes.push(Node::Leaf(Leaf {
+                rows: vec![row],
+                next: next as u32,
+            }));
+            sibling = Some(Sibling::Left(sibling_id));
+        } else {
+            leaf.rows.insert(slot, row);
+            if leaf.rows.len() > LEAF_LIMIT {
+                let split_at = if rightmost && slot == LEAF_LIMIT {
+                    LEAF_LIMIT
+                } else {
+                    leaf.rows.len() / 2
+                };
+                let right = Leaf {
+                    rows: leaf.rows.split_off(split_at),
+                    next: leaf.next,
+                };
+                leaf.next = sibling_id as u32;
+                self.nodes.push(Node::Leaf(right));
+                sibling = Some(Sibling::Right(sibling_id));
+            }
         }
-        for (parent, slot) in path.into_iter().rev() {
+        for (parent, slot, rightmost) in path.into_iter().rev() {
             let Node::Branch(b) = &mut self.nodes[parent] else {
                 unreachable!()
             };
             let mut children = std::mem::take(&mut b.children);
-            if let Some(right) = sibling.take() {
-                children.insert(slot + 1, right);
-            }
-            if children.len() > CHILD_LIMIT {
-                // Bisect the original branch. Keep the new sibling on the
-                // same side as the child whose split produced it.
-                let middle = CHILD_LIMIT / 2;
-                let right = children.split_off(middle + usize::from(slot < middle));
-                sibling = Some(self.nodes.len());
-                self.nodes.push(self.branch(right));
+            match sibling.take() {
+                Some(Sibling::Left(left)) if children.len() == CHILD_LIMIT => {
+                    // Left siblings only propagate along the global left edge.
+                    sibling = Some(Sibling::Left(self.nodes.len()));
+                    self.nodes.push(self.branch(vec![left]));
+                }
+                Some(Sibling::Left(left)) => children.insert(0, left),
+                Some(Sibling::Right(right)) => {
+                    children.insert(slot + 1, right);
+                    if children.len() > CHILD_LIMIT {
+                        let middle = CHILD_LIMIT / 2;
+                        let split_at = if rightmost {
+                            CHILD_LIMIT
+                        } else {
+                            middle + usize::from(slot < middle)
+                        };
+                        let right = children.split_off(split_at);
+                        sibling = Some(Sibling::Right(self.nodes.len()));
+                        self.nodes.push(self.branch(right));
+                    }
+                }
+                None => {}
             }
             self.nodes[parent] = self.branch(children);
         }
-        if let Some(right) = sibling {
-            let left = self.nodes.len();
+        if let Some(sibling) = sibling {
+            let relocated = self.nodes.len();
             let old_root = std::mem::take(&mut self.nodes[0]);
             self.nodes.push(old_root);
-            self.nodes[0] = self.branch(vec![left, right]);
+            let children = match sibling {
+                Sibling::Left(left) => vec![left, relocated],
+                Sibling::Right(right) => vec![relocated, right],
+            };
+            self.nodes[0] = self.branch(children);
         }
         Ok(())
     }

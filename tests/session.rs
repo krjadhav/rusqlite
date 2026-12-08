@@ -63,7 +63,7 @@ fn scans_across_leaf_splits_after_reopen() {
     let out = session(&path, "insert 8 x x\nselect\n.btree\n");
     assert!(out.contains("Error: Duplicate key."));
     assert!(out.contains(&scan));
-    assert!(out.contains("- internal (size 3)"));
+    assert!(out.contains("- internal (size 2)"));
 }
 
 #[test]
@@ -236,14 +236,15 @@ fn full_table_can_fill_other_leaves() {
             session(&path, "select\n"),
             format!("db > {rows}Executed.\ndb > ")
         );
+        let internal = before.matches("- internal (size ").count();
         let expected = match name {
-            "ascending" => (702, 54, 0),
-            "descending" => (384, 54, 318),
-            "stride 53" => (628, 70, 295),
+            "ascending" => (949, 73, 27, 0),
+            "descending" => (949, 73, 27, 0),
+            "stride 53" => (628, 70, 29, 295),
             _ => unreachable!(),
         };
         assert_eq!(
-            (first_full, leaves, accepted.len() - first_full),
+            (first_full, leaves, internal, accepted.len() - first_full),
             expected,
             "{name}"
         );

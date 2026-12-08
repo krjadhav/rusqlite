@@ -127,7 +127,7 @@ impl Node {
             1 => Leaf::decode(page).map(Self::Leaf),
             0 => {
                 let n = word(page, 6) as usize;
-                if !(1..CHILD_LIMIT).contains(&n) {
+                if n >= CHILD_LIMIT || (page[1] == 1 && n == 0) {
                     return Err(invalid("invalid branch size"));
                 }
                 let mut children = Vec::new();
