@@ -1,12 +1,16 @@
-use crate::{
-    page::{LEAF_LIMIT, Leaf, PAGE_SIZE, invalid},
-    statement::Row,
-};
-use std::io;
+use crate::{page::*, statement::Row};
+use std::io::{self, Write};
 
-#[derive(Default)]
 pub struct Table {
-    leaf: Leaf,
+    nodes: Vec<Node>,
+}
+
+impl Default for Table {
+    fn default() -> Self {
+        Self {
+            nodes: vec![Node::default()],
+        }
+    }
 }
 
 impl Table {
@@ -14,45 +18,241 @@ impl Table {
         if bytes.is_empty() {
             return Ok(Self::default());
         }
-        if bytes.len() != PAGE_SIZE || bytes[1] != 1 {
-            return Err(invalid("invalid root page"));
+        let pages = bytes.chunks_exact(PAGE_SIZE);
+        if !pages.remainder().is_empty() || pages.len() > PAGE_LIMIT {
+            return Err(invalid("invalid page count"));
         }
-        let mut leaf = Leaf::decode(bytes)?;
-        leaf.rows.sort_by_key(|r| r.id);
-        if leaf.rows.windows(2).any(|w| w[0].id == w[1].id) {
-            return Err(invalid("duplicate key in database"));
+        let mut nodes = Vec::new();
+        for (id, page) in pages.enumerate() {
+            if page[1] != u8::from(id == 0) {
+                return Err(invalid("invalid root flag"));
+            }
+            nodes.push(Node::decode(page)?);
         }
-        if leaf.next != 0 {
-            return Err(invalid("invalid leaf link"));
+        // The original single-page format stored rows in insertion order.
+        if let [Node::Leaf(leaf)] = &mut nodes[..] {
+            leaf.rows.sort_by_key(|r| r.id);
         }
-        Ok(Self { leaf })
+        let table = Self { nodes };
+        let mut check = TreeCheck::new(table.nodes.len());
+        check.visit(&table, bytes, 0, 0, 0)?;
+        if check.seen.contains(&false) || check.next_leaf != 0 {
+            return Err(invalid("unreachable page or invalid final leaf link"));
+        }
+        Ok(table)
     }
 
     pub fn pages(&self) -> impl Iterator<Item = [u8; PAGE_SIZE]> + '_ {
-        std::iter::once_with(|| self.leaf.encode(true, 0))
+        let mut parents = vec![0; self.nodes.len()];
+        for (id, node) in self.nodes.iter().enumerate() {
+            if let Node::Branch(b) = node {
+                for &child in &b.children {
+                    parents[child] = id;
+                }
+            }
+        }
+        self.nodes
+            .iter()
+            .enumerate()
+            .map(move |(i, n)| n.encode(i == 0, parents[i]))
+    }
+
+    fn maximum(&self, mut id: usize) -> u32 {
+        loop {
+            match &self.nodes[id] {
+                Node::Leaf(l) => return l.rows.last().expect("nonempty child").id,
+                Node::Branch(b) => id = *b.children.last().expect("branch has children"),
+            }
+        }
+    }
+
+    fn branch(&self, children: Vec<usize>) -> Node {
+        let keys = children[..children.len() - 1]
+            .iter()
+            .map(|&id| self.maximum(id))
+            .collect();
+        Node::Branch(Branch { children, keys })
     }
 
     pub fn insert(&mut self, row: Row) -> Result<(), &'static str> {
-        let pos = match self.leaf.rows.binary_search_by_key(&row.id, |r| r.id) {
-            Ok(_) => return Err("Error: Duplicate key."),
-            Err(pos) => pos,
+        let mut path = Vec::new();
+        let mut id = 0;
+        while let Node::Branch(b) = &self.nodes[id] {
+            let slot = b.keys.partition_point(|&key| key < row.id);
+            path.push((id, slot));
+            id = b.children[slot];
+        }
+        let Node::Leaf(leaf) = &mut self.nodes[id] else {
+            unreachable!()
         };
-        if self.leaf.rows.len() == LEAF_LIMIT {
+        let slot = match leaf.rows.binary_search_by_key(&row.id, |r| r.id) {
+            Ok(_) => return Err("Error: Duplicate key."),
+            Err(slot) => slot,
+        };
+        if leaf.rows.len() == LEAF_LIMIT
+            && let Some(&(parent, _)) = path.last()
+            && let Node::Branch(b) = &self.nodes[parent]
+            && b.children.len() == CHILD_LIMIT
+        {
             return Err("Error: Table full.");
         }
-        self.leaf.rows.insert(pos, row);
-        Ok(())
-    }
-
-    pub fn print_tree(&self, out: &mut impl io::Write) -> io::Result<()> {
-        writeln!(out, "- leaf (size {})", self.leaf.rows.len())?;
-        for row in &self.leaf.rows {
-            writeln!(out, "  - {}", row.id)?;
+        let Node::Leaf(leaf) = &mut self.nodes[id] else {
+            unreachable!()
+        };
+        leaf.rows.insert(slot, row);
+        let mut sibling = None;
+        if leaf.rows.len() > LEAF_LIMIT {
+            let right = Leaf {
+                rows: leaf.rows.split_off(leaf.rows.len() / 2),
+                next: leaf.next,
+            };
+            let right_id = self.nodes.len();
+            let Node::Leaf(left) = &mut self.nodes[id] else {
+                unreachable!()
+            };
+            left.next = right_id as u32;
+            self.nodes.push(Node::Leaf(right));
+            sibling = Some(right_id);
+        }
+        for (parent, slot) in path.into_iter().rev() {
+            let Node::Branch(b) = &mut self.nodes[parent] else {
+                unreachable!()
+            };
+            let mut children = std::mem::take(&mut b.children);
+            if let Some(right) = sibling.take() {
+                children.insert(slot + 1, right);
+            }
+            self.nodes[parent] = self.branch(children);
+        }
+        if let Some(right) = sibling {
+            let left = self.nodes.len();
+            let old_root = std::mem::take(&mut self.nodes[0]);
+            self.nodes.push(old_root);
+            self.nodes[0] = self.branch(vec![left, right]);
         }
         Ok(())
     }
 
-    pub fn scan(&self) -> impl Iterator<Item = &Row> {
-        self.leaf.rows.iter()
+    pub fn scan(&self) -> Cursor<'_> {
+        let mut id = 0;
+        while let Node::Branch(b) = &self.nodes[id] {
+            id = b.children[0];
+        }
+        Cursor {
+            table: self,
+            page: Some(id),
+            slot: 0,
+        }
+    }
+
+    pub fn print_tree(&self, out: &mut impl Write) -> io::Result<()> {
+        self.print_node(0, 0, out)
+    }
+
+    fn print_node(&self, id: usize, depth: usize, out: &mut impl Write) -> io::Result<()> {
+        let pad = "  ".repeat(depth);
+        match &self.nodes[id] {
+            Node::Leaf(l) => {
+                writeln!(out, "{pad}- leaf (size {})", l.rows.len())?;
+                for r in &l.rows {
+                    writeln!(out, "{pad}  - {}", r.id)?;
+                }
+            }
+            Node::Branch(b) => {
+                writeln!(out, "{pad}- internal (size {})", b.keys.len())?;
+                for (slot, &child) in b.children.iter().enumerate() {
+                    self.print_node(child, depth + 1, out)?;
+                    if let Some(key) = b.keys.get(slot) {
+                        writeln!(out, "{pad}  - key {key}")?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct Cursor<'a> {
+    table: &'a Table,
+    page: Option<usize>,
+    slot: usize,
+}
+
+impl<'a> Iterator for Cursor<'a> {
+    type Item = &'a Row;
+    fn next(&mut self) -> Option<Self::Item> {
+        let Node::Leaf(leaf) = &self.table.nodes[self.page?] else {
+            unreachable!()
+        };
+        let row = leaf.rows.get(self.slot)?;
+        self.slot += 1;
+        if self.slot == leaf.rows.len() {
+            self.page = (leaf.next != 0).then_some(leaf.next as usize);
+            self.slot = 0;
+        }
+        Some(row)
+    }
+}
+
+// Validate references before any lookup or cursor follows an on-disk page ID.
+struct TreeCheck {
+    seen: Vec<bool>,
+    depth: Option<usize>,
+    previous_key: Option<u32>,
+    next_leaf: usize,
+}
+
+impl TreeCheck {
+    fn new(count: usize) -> Self {
+        Self {
+            seen: vec![false; count],
+            depth: None,
+            previous_key: None,
+            next_leaf: 0,
+        }
+    }
+
+    fn visit(
+        &mut self,
+        table: &Table,
+        bytes: &[u8],
+        id: usize,
+        parent: usize,
+        depth: usize,
+    ) -> io::Result<()> {
+        if id >= self.seen.len() || self.seen[id] {
+            return Err(invalid("invalid child reference"));
+        }
+        self.seen[id] = true;
+        if Node::parent(&bytes[id * PAGE_SIZE..]) != parent {
+            return Err(invalid("incorrect parent reference"));
+        }
+        match &table.nodes[id] {
+            Node::Leaf(l) => {
+                if self.depth.is_some() && (self.depth != Some(depth) || self.next_leaf != id) {
+                    return Err(invalid("inconsistent leaf depth or link"));
+                }
+                if id != 0 && l.rows.is_empty() {
+                    return Err(invalid("empty child leaf"));
+                }
+                self.depth = Some(depth);
+                self.next_leaf = l.next as usize;
+                for row in &l.rows {
+                    if self.previous_key.is_some_and(|prev| prev >= row.id) {
+                        return Err(invalid("keys out of order or duplicated"));
+                    }
+                    self.previous_key = Some(row.id);
+                }
+            }
+            Node::Branch(b) => {
+                for (slot, &child) in b.children.iter().enumerate() {
+                    self.visit(table, bytes, child, id, depth + 1)?;
+                    if slot < b.keys.len() && Some(b.keys[slot]) != self.previous_key {
+                        return Err(invalid("incorrect separator key"));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

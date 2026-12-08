@@ -54,3 +54,16 @@ fn keys_are_unique_and_ordered() {
     assert!(out.contains("(0, zero, z)\n(9, nine, n)\nExecuted."));
     assert!(out.contains("LEAF_NODE_MAX_CELLS: 13"));
 }
+
+#[test]
+fn scans_across_leaf_splits_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("table");
+    let inserts: String = (0..30).rev().map(|i| format!("insert {i} u e\n")).collect();
+    assert!(!session(&path, &inserts).contains("Error"));
+    let scan: String = (0..30).map(|i| format!("({i}, u, e)\n")).collect();
+    let out = session(&path, "insert 8 x x\nselect\n.btree\n");
+    assert!(out.contains("Error: Duplicate key."));
+    assert!(out.contains(&scan));
+    assert!(out.contains("- internal (size 3)"));
+}

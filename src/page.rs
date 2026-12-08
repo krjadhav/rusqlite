@@ -80,3 +80,70 @@ impl Leaf {
         })
     }
 }
+
+// Each separator is the greatest key in the child at the same index.
+// The rightmost child has no separator.
+pub const CHILD_LIMIT: usize = 4;
+
+#[derive(Debug)]
+pub struct Branch {
+    pub children: Vec<usize>,
+    pub keys: Vec<u32>,
+}
+
+#[derive(Debug)]
+pub enum Node {
+    Leaf(Leaf),
+    Branch(Branch),
+}
+
+impl Default for Node {
+    fn default() -> Self {
+        Self::Leaf(Leaf::default())
+    }
+}
+
+impl Node {
+    pub fn encode(&self, root: bool, parent: usize) -> [u8; PAGE_SIZE] {
+        match self {
+            Self::Leaf(leaf) => leaf.encode(root, parent as u32),
+            Self::Branch(branch) => {
+                let mut page = [0; PAGE_SIZE];
+                page[1] = root.into();
+                put(&mut page, 2, parent as u32);
+                put(&mut page, 6, branch.keys.len() as u32);
+                put(&mut page, 10, branch.children[branch.keys.len()] as u32);
+                for (i, &key) in branch.keys.iter().enumerate() {
+                    put(&mut page, 14 + 8 * i, branch.children[i] as u32);
+                    put(&mut page, 18 + 8 * i, key);
+                }
+                page
+            }
+        }
+    }
+
+    pub fn decode(page: &[u8]) -> io::Result<Self> {
+        match page[0] {
+            1 => Leaf::decode(page).map(Self::Leaf),
+            0 => {
+                let n = word(page, 6) as usize;
+                if !(1..CHILD_LIMIT).contains(&n) {
+                    return Err(invalid("invalid branch size"));
+                }
+                let mut children = Vec::new();
+                let mut keys = Vec::new();
+                for i in 0..n {
+                    children.push(word(page, 14 + 8 * i) as usize);
+                    keys.push(word(page, 18 + 8 * i));
+                }
+                children.push(word(page, 10) as usize);
+                Ok(Self::Branch(Branch { children, keys }))
+            }
+            _ => Err(invalid("unknown node type")),
+        }
+    }
+
+    pub fn parent(page: &[u8]) -> usize {
+        word(page, 2) as usize
+    }
+}
