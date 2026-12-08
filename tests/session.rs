@@ -162,6 +162,21 @@ fn corrupted_payload_fails_before_the_prompt() {
 }
 
 #[test]
+fn monotonic_insert_fill_factor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ascending");
+    let commands: String = (0..1009).map(|id| format!("insert {id} u e\n")).collect();
+    let out = session(&path, &commands);
+    let (successes, _) = out.split_once("db > Error: Table full.\n").unwrap();
+    let accepted = successes.matches("db > Executed.\n").count();
+    assert_eq!(successes, "db > Executed.\n".repeat(accepted));
+    // At the old limit, 53 completed leaves each had six unused slots.
+    assert!(accepted >= 384 + 53 * 6, "accepted {accepted} rows");
+    let tree = session(&path, ".btree\n");
+    assert_eq!(tree.matches("- leaf (size 13)").count() * 13, accepted);
+}
+
+#[test]
 fn full_table_can_fill_other_leaves() {
     // 1009 is prime, so the stride visits every even key exactly once.
     let domain = 1009;
@@ -193,8 +208,7 @@ fn full_table_can_fill_other_leaves() {
                 "db > Executed.\n".repeat(first_full)
             )
         );
-        let before = session(&path, ".dbinfo\n.btree\n");
-        assert!(before.contains("Data pages: 100\n"));
+        let before = session(&path, ".btree\n");
         let leaves = before.matches("- leaf (size ").count();
 
         let odds: Vec<_> = (0..domain).map(|i| 2 * i + 1).collect();
@@ -210,8 +224,7 @@ fn full_table_can_fill_other_leaves() {
             }
         }
         assert_eq!(replies.collect::<Vec<_>>(), [""]);
-        assert!(accepted.len() > first_full, "{name}");
-        assert_eq!(accepted.len(), leaves * 13, "{name}");
+
         println!(
             "{name}: {first_full} before refusal, {leaves} leaves, {} more rows",
             accepted.len() - first_full
@@ -223,6 +236,20 @@ fn full_table_can_fill_other_leaves() {
             session(&path, "select\n"),
             format!("db > {rows}Executed.\ndb > ")
         );
-        assert!(session(&path, ".dbinfo\n").contains("Data pages: 100\n"));
+        let expected = match name {
+            "ascending" => (702, 54, 0),
+            "descending" => (384, 54, 318),
+            "stride 53" => (628, 70, 295),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            (first_full, leaves, accepted.len() - first_full),
+            expected,
+            "{name}"
+        );
+        let after = session(&path, ".dbinfo\n.btree\n");
+        let final_leaves = after.matches("- leaf (size ").count();
+        assert_eq!(accepted.len(), final_leaves * 13, "{name}");
+        assert!(after.contains("Data pages: 100\n"));
     }
 }

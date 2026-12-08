@@ -15,3 +15,20 @@ A leaf has room for 13 rows. When an ascending insert brings its count to 14, th
 The stride run exposes a second cost. Its 71 leaves left 29 pages for internal nodes, compared with 46 internal pages in the ascending run. Once the odd inserts filled every leaf, those 17 extra leaves accounted for the entire 221-row difference. These counts describe three deterministic workloads under the current split rules. They measure neither a universal row limit nor the average capacity under random insertion.
 
 Reproduce the table with `cargo test --locked full_table_can_fill_other_leaves -- --nocapture`. The test reads the page count from `.dbinfo` and counts leaves in `.btree`, so the explanation can be checked through the same CLI that reported the refusal.
+
+## v3.1.0 — asymmetric split
+
+The prototype accepted 702 ascending even IDs before the first refusal, up from 384 (+318, or 82.8%). Both versions used 54 leaves. Keeping the previous 13 rows together filled all 54 leaves by the first refusal.
+
+The measurements below stop at the first refused even ID. File size includes the 4,096-byte header page. The final column counts subsequent successful odd inserts from the same backfill pass used in round 1.
+
+| Split policy | Workload | Rows accepted | Leaves used | Internal pages | File size (bytes) | Odd backfill |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| v3.0.1 | Ascending | 384 | 54 | 46 | 413,696 | 318 |
+| Prototype | Ascending | 702 | 54 | 46 | 413,696 | 0 |
+| v3.0.1 | Descending | 384 | 54 | 46 | 413,696 | 318 |
+| Prototype | Descending | 384 | 54 | 46 | 413,696 | 318 |
+| v3.0.1 | Stride 53 | 634 | 71 | 29 | 413,696 | 289 |
+| Prototype | Stride 53 | 628 | 70 | 29 | 409,600 | 295 |
+
+Stride 53 starts with 20 ascending even IDs (0, 106, …, 2014) before wrapping to 102. Insert 14 therefore splits the root leaf 13/1. At first refusal, the prototype had used 99 data pages. The remaining page could not accommodate that split cascade. Later backfill could use it, bringing the file to 413,696 bytes and the total to 923 rows, the same final count as v3.0.1. Backfill added the 71st leaf and filled all 71 leaves to 13 rows each.

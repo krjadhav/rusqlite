@@ -110,8 +110,14 @@ impl Table {
         leaf.rows.insert(slot, row);
         let mut sibling = None;
         if leaf.rows.len() > LEAF_LIMIT {
+            // The final leaf in tree order has no next sibling.
+            let split_at = if leaf.next == 0 && slot == LEAF_LIMIT {
+                LEAF_LIMIT
+            } else {
+                leaf.rows.len() / 2
+            };
             let right = Leaf {
-                rows: leaf.rows.split_off(leaf.rows.len() / 2),
+                rows: leaf.rows.split_off(split_at),
                 next: leaf.next,
             };
             leaf.next = right_id as u32;
