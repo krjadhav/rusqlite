@@ -33,7 +33,7 @@ fn reopen_after_exit_and_eof() {
         session(&path, "insert 7 Ada ada@example.org\n.exit\n"),
         "db > Executed.\ndb > "
     );
-    assert_eq!(std::fs::metadata(&path).unwrap().len(), 4096);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
     assert_eq!(
         session(&path, "select\n"),
         "db > (7, Ada, ada@example.org)\nExecuted.\ndb > "
@@ -118,4 +118,45 @@ fn malformed_file_is_rejected_without_overwriting_it() {
         assert!(!output.status.success());
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
+}
+
+#[test]
+fn legacy_files_upgrade_only_after_a_successful_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy");
+    let mut leaf = vec![0; 4096];
+    leaf[..2].copy_from_slice(&[1, 1]);
+    leaf[6] = 1;
+    leaf[14] = 9;
+    leaf[18] = 9;
+    leaf[22] = b'u';
+    leaf[55] = b'e';
+    std::fs::write(&path, &leaf).unwrap();
+    assert!(session(&path, "select\n.dbinfo\n").contains("Database format: legacy"));
+    assert_eq!(std::fs::read(&path).unwrap(), leaf);
+    session(&path, "insert 10 new e\n");
+    let upgraded = std::fs::read(&path).unwrap();
+    assert!(upgraded.starts_with(b"RUSQLDB\0"));
+    let scan = session(&path, "select\n.dbinfo\n");
+    assert!(scan.contains("(9, u, e)\n(10, new, e)"));
+    assert!(scan.contains("Change counter: 1"));
+    assert_eq!(upgraded, std::fs::read(&path).unwrap());
+}
+
+#[test]
+fn corrupted_payload_fails_before_the_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("damaged");
+    session(&path, "insert 3 name mail\n");
+    let mut data = std::fs::read(&path).unwrap();
+    data[4096 + 22] ^= 1;
+    std::fs::write(&path, &data).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rusqlite"))
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("checksum mismatch on page 1"));
+    assert_eq!(data, std::fs::read(&path).unwrap());
 }

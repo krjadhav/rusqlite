@@ -14,7 +14,7 @@ impl Default for Table {
 }
 
 impl Table {
-    pub fn load(bytes: &[u8]) -> io::Result<Self> {
+    pub fn load(bytes: &[u8], legacy: bool) -> io::Result<Self> {
         if bytes.is_empty() {
             return Ok(Self::default());
         }
@@ -30,7 +30,7 @@ impl Table {
             nodes.push(Node::decode(page)?);
         }
         // The original single-page format stored rows in insertion order.
-        if let [Node::Leaf(leaf)] = &mut nodes[..] {
+        if legacy && let [Node::Leaf(leaf)] = &mut nodes[..] {
             leaf.rows.sort_by_key(|r| r.id);
         }
         let table = Self { nodes };
@@ -42,7 +42,11 @@ impl Table {
         Ok(table)
     }
 
-    pub fn pages(&self) -> impl Iterator<Item = [u8; PAGE_SIZE]> + '_ {
+    pub fn page_count(&self) -> usize {
+        self.nodes.len() + 1
+    }
+
+    pub fn pages(&self) -> impl ExactSizeIterator<Item = [u8; PAGE_SIZE]> + '_ {
         let mut parents = vec![0; self.nodes.len()];
         for (id, node) in self.nodes.iter().enumerate() {
             if let Node::Branch(b) = node {

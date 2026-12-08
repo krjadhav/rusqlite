@@ -1,3 +1,4 @@
+mod format;
 mod page;
 mod pager;
 mod table;
@@ -6,7 +7,14 @@ mod statement;
 use statement::{Statement, prepare};
 use std::io::{self, BufRead, Write};
 
-fn run(input: impl BufRead, mut output: impl Write, table: &mut Table) -> io::Result<()> {
+fn run(
+    input: impl BufRead,
+    mut output: impl Write,
+    table: &mut Table,
+    header: format::Header,
+    legacy: bool,
+) -> io::Result<bool> {
+    let mut dirty = false;
     let mut lines = input.lines();
     loop {
         write!(output, "db > ")?;
@@ -19,6 +27,17 @@ fn run(input: impl BufRead, mut output: impl Write, table: &mut Table) -> io::Re
             ".btree" => {
                 writeln!(output, "Tree:")?;
                 table.print_tree(&mut output)?;
+            }
+            ".dbinfo" => {
+                let disk_format = if legacy { "legacy" } else { "3.0" };
+                writeln!(output, "Database format: {disk_format}")?;
+                writeln!(output, "Page size: {}", page::PAGE_SIZE)?;
+                writeln!(output, "Data pages: {}", table.page_count() - 1)?;
+                writeln!(output, "Root page: {}", if legacy { 0 } else { 1 })?;
+                writeln!(output, "Free pages: 0")?;
+                writeln!(output, "Schema version: 1")?;
+                writeln!(output, "User version: {}", header.user_version)?;
+                writeln!(output, "Change counter: {}", header.changes)?;
             }
             ".constants" => {
                 use page::*;
@@ -42,6 +61,7 @@ fn run(input: impl BufRead, mut output: impl Write, table: &mut Table) -> io::Re
                             writeln!(output, "{message}")?;
                             continue;
                         }
+                        dirty = true;
                     }
                     Ok(Statement::Select) => {
                         for row in table.scan() {
@@ -57,7 +77,7 @@ fn run(input: impl BufRead, mut output: impl Write, table: &mut Table) -> io::Re
             }
         }
     }
-    Ok(())
+    Ok(dirty)
 }
 
 fn main() -> io::Result<()> {
@@ -67,9 +87,18 @@ fn main() -> io::Result<()> {
         .filter(|_| args.next().is_none())
         .ok_or_else(|| io::Error::other("Usage: rusqlite <database>"))?;
     let (pager, bytes) = pager::Pager::open(path.as_ref())?;
-    let mut table = Table::load(&bytes)?;
-    run(io::stdin().lock(), io::stdout().lock(), &mut table)?;
-    pager.save(table.pages())
+    let mut table = Table::load(&bytes, pager.legacy)?;
+    let dirty = run(
+        io::stdin().lock(),
+        io::stdout().lock(),
+        &mut table,
+        pager.header,
+        pager.legacy,
+    )?;
+    if dirty || bytes.is_empty() {
+        pager.save(table.pages())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -83,6 +112,8 @@ mod tests {
             &b".unknown\n.exit\nignored\n"[..],
             &mut out,
             &mut Table::default(),
+            format::Header::default(),
+            false,
         )
         .unwrap();
         assert_eq!(out, b"db > Unrecognized command '.unknown'.\ndb > ");
