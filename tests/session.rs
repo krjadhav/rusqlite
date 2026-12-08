@@ -160,3 +160,69 @@ fn corrupted_payload_fails_before_the_prompt() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("checksum mismatch on page 1"));
     assert_eq!(data, std::fs::read(&path).unwrap());
 }
+
+#[test]
+fn full_table_can_fill_other_leaves() {
+    // 1009 is prime, so the stride visits every even key exactly once.
+    let domain = 1009;
+    let orders = [
+        ("ascending", (0..domain).collect::<Vec<_>>()),
+        ("descending", (0..domain).rev().collect()),
+        ("stride 53", (0..domain).map(|i| i * 53 % domain).collect()),
+    ];
+    for (name, order) in orders {
+        let dir = tempfile::tempdir().unwrap();
+        let keys: Vec<_> = order.iter().map(|i| 2 * i).collect();
+        let insert = |key: &usize| format!("insert {key} u e\n");
+        let commands: String = keys.iter().map(insert).collect();
+        let probe = session(&dir.path().join("probe"), &commands);
+        let first_full = probe
+            .split("db > ")
+            .skip(1)
+            .position(|reply| reply == "Error: Table full.\n")
+            .expect("even-key workload should exhaust the page budget");
+
+        // Replay only through the first refusal so later even inserts in the
+        // probe cannot affect how much room the odd keys find.
+        let path = dir.path().join("replay");
+        let commands: String = keys[..=first_full].iter().map(insert).collect();
+        assert_eq!(
+            session(&path, &commands),
+            format!(
+                "{}db > Error: Table full.\ndb > ",
+                "db > Executed.\n".repeat(first_full)
+            )
+        );
+        let before = session(&path, ".dbinfo\n.btree\n");
+        assert!(before.contains("Data pages: 100\n"));
+        let leaves = before.matches("- leaf (size ").count();
+
+        let odds: Vec<_> = (0..domain).map(|i| 2 * i + 1).collect();
+        let commands: String = odds.iter().map(insert).collect();
+        let out = session(&path, &commands);
+        let mut replies = out.split("db > ").skip(1);
+        let mut accepted = keys[..first_full].to_vec();
+        for key in odds {
+            match replies.next() {
+                Some("Executed.\n") => accepted.push(key),
+                Some("Error: Table full.\n") => {}
+                reply => panic!("unexpected reply to insert {key}: {reply:?}"),
+            }
+        }
+        assert_eq!(replies.collect::<Vec<_>>(), [""]);
+        assert!(accepted.len() > first_full, "{name}");
+        assert_eq!(accepted.len(), leaves * 13, "{name}");
+        println!(
+            "{name}: {first_full} before refusal, {leaves} leaves, {} more rows",
+            accepted.len() - first_full
+        );
+
+        accepted.sort_unstable();
+        let rows: String = accepted.iter().map(|k| format!("({k}, u, e)\n")).collect();
+        assert_eq!(
+            session(&path, "select\n"),
+            format!("db > {rows}Executed.\ndb > ")
+        );
+        assert!(session(&path, ".dbinfo\n").contains("Data pages: 100\n"));
+    }
+}
