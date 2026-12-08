@@ -1,6 +1,9 @@
+mod statement;
+use statement::{Statement, prepare};
 use std::io::{self, BufRead, Write};
 
 fn run(input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+    let mut rows = Vec::new();
     let mut lines = input.lines();
     loop {
         write!(output, "db > ")?;
@@ -11,7 +14,21 @@ fn run(input: impl BufRead, mut output: impl Write) -> io::Result<()> {
         match line.trim() {
             ".exit" => break,
             cmd if cmd.starts_with('.') => writeln!(output, "Unrecognized command '{cmd}'.")?,
-            sql => writeln!(output, "Unrecognized keyword at start of '{sql}'.")?,
+            sql => {
+                match prepare(sql) {
+                    Ok(Statement::Insert(row)) => rows.push(row),
+                    Ok(Statement::Select) => {
+                        for row in &rows {
+                            writeln!(output, "{row}")?;
+                        }
+                    }
+                    Err(message) => {
+                        writeln!(output, "{message}")?;
+                        continue;
+                    }
+                }
+                writeln!(output, "Executed.")?;
+            }
         }
     }
     Ok(())
