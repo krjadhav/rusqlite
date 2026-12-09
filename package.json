@@ -1,5 +1,6 @@
 {
   "name": "rusqlite",
   "version": "3.5.0",
+  "description": "A single-table database engine in Rust with an interactive CLI for inserting rows, scanning by primary key, and inspecting B+ tree page splits.",
   "private": true
 }

@@ -4,7 +4,7 @@ A small, single-table database engine written in Rust. Insert rows out of order,
 
 ## Run your first session
 
-From the repository root, use Cargo to open a new database file.
+With a Rust toolchain that supports the 2024 edition, run this command from the repository root. Choose a fresh filename for the example.
 
 ```sh
 cargo run --locked -- example.db
@@ -39,9 +39,29 @@ Run the same Cargo command again and enter `select` to see both rows. The engine
 
 ## Inspect a page split
 
-Start with an empty database and insert 14 distinct IDs. A leaf holds 13 rows, so the 14th insert splits it into two leaves. Run `.btree` to see the new root and its separator key. Run `select` to see how the scan follows the linked leaves in order.
+A leaf page holds 13 rows. To watch the first split, run the example against a fresh file. It inserts IDs 1 through 14, prints the tree with `.btree`, then scans the rows with `select`.
 
-The engine loads the whole tree into memory and supports up to 100 data pages of 4,096 bytes each. Format 3.0 adds a header page and verifies a CRC32C checksum on every page when opening the file. One process can open a database at a time.
+```sh
+cargo run --locked -- split.db < examples/first-split.txt
+```
+
+```mermaid
+flowchart TD
+    root["Root · separator key 13"]
+    left["Leaf · IDs 1–13"]
+    right["Leaf · ID 14"]
+    root --> left
+    root --> right
+    left -. next leaf .-> right
+```
+
+The root stores 13, the largest key in its left child. A scan starts at the leftmost leaf and follows the next-leaf link to read the final row, ID 14. [View the example commands](examples/first-split.txt).
+
+## How the engine opens and saves files
+
+Each data page occupies 4,096 bytes. Format 3.0 reserves a separate header page and protects pages with CRC32C checksums. One process can open a database at a time.
+
+The library reader fetches and caches pages as it visits them. The CLI checks the entire tree before showing its first prompt. On the first insert into an existing database, it loads the tree into a write buffer. The default writer supports up to 100 data pages. The reader can scan larger trees.
 
 ## Run the tests
 

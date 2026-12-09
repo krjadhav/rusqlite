@@ -1,0 +1,17 @@
+insert 1 user1 user1@example.org
+insert 2 user2 user2@example.org
+insert 3 user3 user3@example.org
+insert 4 user4 user4@example.org
+insert 5 user5 user5@example.org
+insert 6 user6 user6@example.org
+insert 7 user7 user7@example.org
+insert 8 user8 user8@example.org
+insert 9 user9 user9@example.org
+insert 10 user10 user10@example.org
+insert 11 user11 user11@example.org
+insert 12 user12 user12@example.org
+insert 13 user13 user13@example.org
+insert 14 user14 user14@example.org
+.btree
+select
+.exit
