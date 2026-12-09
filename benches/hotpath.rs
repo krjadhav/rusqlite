@@ -1,14 +1,15 @@
-//! Wall-clock baselines for the three hot paths: `insert`, `scan` (full
-//! `select`), and `open+load`. Each group runs the identical workload
-//! against the bundled SQLite so the criterion output shows the delta.
-//! Timings are reported, never asserted. Keep iterations short: the suite
-//! is meant to fit a dev loop.
+//! Wall-clock baselines for the hot paths: `insert`, `scan` (full `select`),
+//! `open_and_load`, and `partial_scan` (first 10 rows of a 900-row DB, the
+//! workload lazy page loading targets). Each group runs the identical
+//! workload against the bundled SQLite so the criterion output shows the
+//! delta. Timings are reported, never asserted. Keep iterations short: the
+//! suite is meant to fit a dev loop.
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use rusqlite::Connection;
 use rusqlite_engine::pager::Pager;
 use rusqlite_engine::statement::Row;
-use rusqlite_engine::table::Table;
+use rusqlite_engine::table::{Table, TableReader};
 use std::hint::black_box;
 use std::path::Path;
 use std::time::Duration;
@@ -19,6 +20,7 @@ const SIZES: [u32; 4] = [10, 100, 500, 900];
 // between 575 and 600 rows.
 const RANDOM_SIZES: [u32; 4] = [10, 100, 500, 550];
 const SCAN_ROWS: u32 = 900;
+const PARTIAL_ROWS: usize = 10;
 
 const SCHEMA: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, username TEXT, email TEXT);";
 
@@ -101,7 +103,11 @@ fn insert_group(c: &mut Criterion, name: &str, keys: fn(u32) -> Vec<u32>, sizes:
 
 fn scan_group(c: &mut Criterion) {
     let keys = keys_ascending(SCAN_ROWS);
-    let table = insert_engine(&keys);
+    let dir = tempfile::tempdir().unwrap();
+    let engine_path = dir.path().join("engine.db");
+    build_engine_db(&engine_path);
+    let pager = Pager::open(&engine_path).unwrap();
+    let reader = TableReader::new(&pager);
     let db = insert_sqlite(&keys);
     let mut select = db
         .prepare("SELECT id, username, email FROM t ORDER BY id")
@@ -110,7 +116,7 @@ fn scan_group(c: &mut Criterion) {
     group.bench_function("engine", |b| {
         b.iter(|| {
             let mut sum = 0_u64;
-            for row in table.scan() {
+            for row in reader.scan() {
                 sum += black_box(row.id) as u64;
             }
             black_box(sum)
@@ -132,8 +138,8 @@ fn scan_group(c: &mut Criterion) {
 }
 
 fn build_engine_db(path: &Path) {
-    let (pager, bytes) = Pager::open(path).unwrap();
-    assert!(bytes.is_empty());
+    let mut pager = Pager::open(path).unwrap();
+    assert_eq!(pager.data_pages(), 0);
     let table = insert_engine(&keys_ascending(SCAN_ROWS));
     pager.save(table.pages()).unwrap();
 }
@@ -158,9 +164,11 @@ fn open_and_load_group(c: &mut Criterion) {
     let mut group = c.benchmark_group("open_and_load");
     group.bench_function("engine", |b| {
         b.iter(|| {
-            let (pager, bytes) = Pager::open(black_box(&engine_path)).unwrap();
-            let table = Table::load(black_box(&bytes), pager.legacy).unwrap();
-            black_box(table.page_count())
+            // Lazy open: the header page is the only read; data pages are
+            // CRC-verified on first touch during scans.
+            let pager = Pager::open(black_box(&engine_path)).unwrap();
+            let reader = TableReader::new(&pager);
+            black_box(reader.page_count())
         })
     });
     group.bench_function("sqlite", |b| {
@@ -177,11 +185,50 @@ fn open_and_load_group(c: &mut Criterion) {
     group.finish();
 }
 
+fn partial_scan_group(c: &mut Criterion) {
+    let dir = tempfile::tempdir().unwrap();
+    let engine_path = dir.path().join("engine.db");
+    let sqlite_path = dir.path().join("sqlite.db");
+    build_engine_db(&engine_path);
+    build_sqlite_db(&sqlite_path);
+    let mut group = c.benchmark_group("partial_scan");
+    group.bench_function("engine", |b| {
+        b.iter(|| {
+            let pager = Pager::open(black_box(&engine_path)).unwrap();
+            let reader = TableReader::new(&pager);
+            let mut sum = 0_u64;
+            for row in reader.scan().take(PARTIAL_ROWS) {
+                sum += black_box(row.id) as u64;
+            }
+            black_box(sum)
+        })
+    });
+    group.bench_function("sqlite", |b| {
+        b.iter(|| {
+            let db = Connection::open(black_box(&sqlite_path)).unwrap();
+            let mut stmt = db
+                .prepare("SELECT id, username, email FROM t ORDER BY id LIMIT 10")
+                .unwrap();
+            let mut sum = 0_u64;
+            {
+                let mut rows = stmt.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    sum += black_box(row.get::<_, u32>(0).unwrap()) as u64;
+                }
+            }
+            drop(stmt);
+            black_box(sum)
+        })
+    });
+    group.finish();
+}
+
 fn hotpath(c: &mut Criterion) {
     insert_group(c, "insert_ascending", keys_ascending, SIZES);
     insert_group(c, "insert_random", keys_random, RANDOM_SIZES);
     scan_group(c);
     open_and_load_group(c);
+    partial_scan_group(c);
 }
 
 criterion_group! {

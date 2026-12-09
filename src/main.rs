@@ -1,14 +1,15 @@
 use rusqlite_engine::statement::{Statement, prepare};
-use rusqlite_engine::{format, page, pager, table::Table};
+use rusqlite_engine::table::{Table, TableReader};
+use rusqlite_engine::{page, pager};
 use std::io::{self, BufRead, Write};
 
 fn run(
     input: impl BufRead,
     mut output: impl Write,
-    table: &mut Table,
-    header: format::Header,
-    legacy: bool,
+    pager: &pager::Pager,
+    table: &mut Option<Table>,
 ) -> io::Result<bool> {
+    let reader = TableReader::new(pager);
     let mut dirty = false;
     let mut lines = input.lines();
     loop {
@@ -21,18 +22,25 @@ fn run(
             ".exit" => break,
             ".btree" => {
                 writeln!(output, "Tree:")?;
-                table.print_tree(&mut output)?;
+                match table {
+                    Some(table) => table.print_tree(&mut output)?,
+                    None => reader.print_tree(&mut output)?,
+                }
             }
             ".dbinfo" => {
-                let disk_format = if legacy { "legacy" } else { "3.0" };
+                let data_pages = match table {
+                    Some(table) => table.page_count() - 1,
+                    None => reader.page_count() as usize,
+                };
+                let disk_format = if pager.legacy { "legacy" } else { "3.0" };
                 writeln!(output, "Database format: {disk_format}")?;
                 writeln!(output, "Page size: {}", page::PAGE_SIZE)?;
-                writeln!(output, "Data pages: {}", table.page_count() - 1)?;
-                writeln!(output, "Root page: {}", if legacy { 0 } else { 1 })?;
+                writeln!(output, "Data pages: {data_pages}")?;
+                writeln!(output, "Root page: {}", if pager.legacy { 0 } else { 1 })?;
                 writeln!(output, "Free pages: 0")?;
                 writeln!(output, "Schema version: 1")?;
-                writeln!(output, "User version: {}", header.user_version)?;
-                writeln!(output, "Change counter: {}", header.changes)?;
+                writeln!(output, "User version: {}", pager.header.user_version)?;
+                writeln!(output, "Change counter: {}", pager.header.changes)?;
             }
             ".constants" => {
                 use page::*;
@@ -52,17 +60,28 @@ fn run(
             sql => {
                 match prepare(sql) {
                     Ok(Statement::Insert(row)) => {
+                        if table.is_none() {
+                            *table = Some(Table::load_from(pager)?);
+                        }
+                        let table = table.as_mut().expect("write buffer just loaded");
                         if let Err(message) = table.insert(row) {
                             writeln!(output, "{message}")?;
                             continue;
                         }
                         dirty = true;
                     }
-                    Ok(Statement::Select) => {
-                        for row in table.scan() {
-                            writeln!(output, "{row}")?;
+                    Ok(Statement::Select) => match table {
+                        Some(table) => {
+                            for row in table.scan() {
+                                writeln!(output, "{row}")?;
+                            }
                         }
-                    }
+                        None => {
+                            for row in reader.scan() {
+                                writeln!(output, "{row}")?;
+                            }
+                        }
+                    },
                     Err(message) => {
                         writeln!(output, "{message}")?;
                         continue;
@@ -81,16 +100,16 @@ fn main() -> io::Result<()> {
         .next()
         .filter(|_| args.next().is_none())
         .ok_or_else(|| io::Error::other("Usage: rusqlite <database>"))?;
-    let (pager, bytes) = pager::Pager::open(path.as_ref())?;
-    let mut table = Table::load(&bytes, pager.legacy)?;
-    let dirty = run(
-        io::stdin().lock(),
-        io::stdout().lock(),
-        &mut table,
-        pager.header,
-        pager.legacy,
-    )?;
-    if dirty || bytes.is_empty() {
+    let mut pager = pager::Pager::open(path.as_ref())?;
+    // A damaged file must fail before the first prompt, so the CLI validates
+    // the whole tree up front; page bytes stay cached for the reads below.
+    TableReader::new(&pager).structural_check()?;
+    // A fresh file has no pages to read; the default table doubles as the
+    // write buffer so the first save publishes the header page.
+    let mut table = (pager.data_pages() == 0).then(Table::default);
+    let dirty = run(io::stdin().lock(), io::stdout().lock(), &pager, &mut table)?;
+    if dirty || pager.data_pages() == 0 {
+        let table = table.unwrap_or_default();
         pager.save(table.pages())?;
     }
     Ok(())
@@ -102,13 +121,15 @@ mod tests {
 
     #[test]
     fn recovers_after_unknown_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let pager = pager::Pager::open(&dir.path().join("db")).unwrap();
+        let mut table = Some(Table::default());
         let mut out = Vec::new();
         run(
             &b".unknown\n.exit\nignored\n"[..],
             &mut out,
-            &mut Table::default(),
-            format::Header::default(),
-            false,
+            &pager,
+            &mut table,
         )
         .unwrap();
         assert_eq!(out, b"db > Unrecognized command '.unknown'.\ndb > ");

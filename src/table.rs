@@ -1,8 +1,11 @@
-use crate::{page::*, statement::Row};
+use crate::{page::*, pager::Pager, statement::Row};
 use std::io::{self, Write};
 
 pub struct Table {
     nodes: Vec<Node>,
+    // Write-side page budget, consulted before every split cascade. Readers
+    // ignore it: a tree built under a larger budget still scans back fully.
+    cap: usize,
 }
 
 enum Sibling {
@@ -14,37 +17,47 @@ impl Default for Table {
     fn default() -> Self {
         Self {
             nodes: vec![Node::default()],
+            cap: PAGE_LIMIT,
         }
     }
 }
 
 impl Table {
-    pub fn load(bytes: &[u8], legacy: bool) -> io::Result<Self> {
-        if bytes.is_empty() {
+    // The write path keeps the whole tree hot: the current balancer needs
+    // every node resident to reserve split cascades.
+    pub fn load_from(pager: &Pager) -> io::Result<Self> {
+        let count = pager.data_pages() as usize;
+        if count == 0 {
             return Ok(Self::default());
         }
-        let pages = bytes.chunks_exact(PAGE_SIZE);
-        if !pages.remainder().is_empty() || pages.len() > PAGE_LIMIT {
-            return Err(invalid("invalid page count"));
-        }
-        let mut nodes = Vec::new();
-        for (id, page) in pages.enumerate() {
+        let mut nodes = Vec::with_capacity(count);
+        for id in 0..count {
+            let page = pager.page(id as u32)?;
             if page[1] != u8::from(id == 0) {
                 return Err(invalid("invalid root flag"));
             }
-            nodes.push(Node::decode(page)?);
+            nodes.push(Node::decode(&page)?);
         }
         // The original single-page format stored rows in insertion order.
-        if legacy && let [Node::Leaf(leaf)] = &mut nodes[..] {
+        if pager.legacy
+            && let [Node::Leaf(leaf)] = &mut nodes[..]
+        {
             leaf.rows.sort_by_key(|r| r.id);
         }
-        let table = Self { nodes };
+        let table = Self {
+            nodes,
+            cap: PAGE_LIMIT,
+        };
         let mut check = TreeCheck::new(table.nodes.len());
-        check.visit(&table, bytes, 0, 0, 0)?;
+        check.visit(&table, pager, 0, 0, 0)?;
         if check.seen.contains(&false) || check.next_leaf != 0 {
             return Err(invalid("unreachable page or invalid final leaf link"));
         }
         Ok(table)
+    }
+
+    pub fn set_page_cap(&mut self, cap: usize) {
+        self.cap = cap;
     }
 
     pub fn page_count(&self) -> usize {
@@ -106,7 +119,7 @@ impl Table {
                 matches!(&self.nodes[parent], Node::Branch(b) if b.children.len() == CHILD_LIMIT)
             }).count();
             let new_root = usize::from(full_parents == path.len());
-            if self.nodes.len() + 1 + full_parents + new_root > PAGE_LIMIT {
+            if self.nodes.len() + 1 + full_parents + new_root > self.cap {
                 return Err("Error: Table full.");
             }
         }
@@ -246,6 +259,131 @@ impl<'a> Iterator for Cursor<'a> {
     }
 }
 
+// Read-only view over a pager: pages are CRC-verified on first touch and
+// leaves are decoded as the scan reaches them, never up front. Corruption in
+// an untraversed page surfaces when the scan reaches it; run
+// `structural_check` first when a corrupt file must fail before any output.
+pub struct TableReader<'a> {
+    pager: &'a Pager,
+    root: u32,
+}
+
+impl<'a> TableReader<'a> {
+    pub fn new(pager: &'a Pager) -> Self {
+        Self { pager, root: 0 }
+    }
+
+    pub fn page_count(&self) -> u32 {
+        self.pager.data_pages()
+    }
+
+    // Full validation for callers that need a corrupt file rejected before
+    // any output (the CLI does this so a damaged file fails before the
+    // prompt). Walks every page through the pager cache.
+    pub fn structural_check(&self) -> io::Result<()> {
+        Table::load_from(self.pager).map(|_| ())
+    }
+
+    fn leftmost_leaf(&self) -> io::Result<u32> {
+        let mut id = self.root;
+        loop {
+            let node = {
+                let page = self.pager.page(id)?;
+                Node::decode(&page)?
+            };
+            match node {
+                Node::Leaf(_) => return Ok(id),
+                Node::Branch(b) => id = b.children[0] as u32,
+            }
+        }
+    }
+
+    pub fn scan(&self) -> Scan<'a> {
+        let leaf = if self.pager.data_pages() == 0 {
+            None
+        } else {
+            Some(
+                self.leftmost_leaf()
+                    .unwrap_or_else(|error| panic!("{error}")),
+            )
+        };
+        Scan {
+            pager: self.pager,
+            legacy: self.pager.legacy,
+            leaf,
+            rows: Vec::new().into_iter(),
+        }
+    }
+
+    pub fn print_tree(&self, out: &mut impl Write) -> io::Result<()> {
+        if self.pager.data_pages() == 0 {
+            return writeln!(out, "- leaf (size 0)");
+        }
+        self.print_node(self.root, 0, out)
+    }
+
+    fn print_node(&self, id: u32, depth: usize, out: &mut impl Write) -> io::Result<()> {
+        // Decode before recursing so the page borrow is released: a cache
+        // miss below needs a mutable borrow of the pager cache.
+        let node = {
+            let page = self.pager.page(id)?;
+            Node::decode(&page)?
+        };
+        let pad = "  ".repeat(depth);
+        match node {
+            Node::Leaf(l) => {
+                writeln!(out, "{pad}- leaf (size {})", l.rows.len())?;
+                for r in &l.rows {
+                    writeln!(out, "{pad}  - {}", r.id)?;
+                }
+            }
+            Node::Branch(b) => {
+                writeln!(out, "{pad}- internal (size {})", b.keys.len())?;
+                for (slot, &child) in b.children.iter().enumerate() {
+                    self.print_node(child as u32, depth + 1, out)?;
+                    if let Some(key) = b.keys.get(slot) {
+                        writeln!(out, "{pad}  - key {key}")?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct Scan<'a> {
+    pager: &'a Pager,
+    legacy: bool,
+    leaf: Option<u32>,
+    rows: std::vec::IntoIter<Row>,
+}
+
+impl Iterator for Scan<'_> {
+    type Item = Row;
+    fn next(&mut self) -> Option<Row> {
+        loop {
+            if let Some(row) = self.rows.next() {
+                return Some(row);
+            }
+            let id = self.leaf?;
+            let (rows, next) = {
+                let page = self
+                    .pager
+                    .page(id)
+                    .unwrap_or_else(|error| panic!("{error}"));
+                let mut leaf = Leaf::decode(&page).unwrap_or_else(|error| panic!("{error}"));
+                // Legacy single-page files stored rows in insertion order.
+                if self.legacy {
+                    leaf.rows.sort_by_key(|r| r.id);
+                }
+                (leaf.rows, leaf.next)
+            };
+            self.rows = rows.into_iter();
+            self.leaf = (next != 0).then_some(next);
+        }
+    }
+}
+
 // Validate references before any lookup or cursor follows an on-disk page ID.
 struct TreeCheck {
     seen: Vec<bool>,
@@ -267,7 +405,7 @@ impl TreeCheck {
     fn visit(
         &mut self,
         table: &Table,
-        bytes: &[u8],
+        pager: &Pager,
         id: usize,
         parent: usize,
         depth: usize,
@@ -276,7 +414,7 @@ impl TreeCheck {
             return Err(invalid("invalid child reference"));
         }
         self.seen[id] = true;
-        if Node::parent(&bytes[id * PAGE_SIZE..]) != parent {
+        if Node::parent(&pager.page(id as u32)?) != parent {
             return Err(invalid("incorrect parent reference"));
         }
         match &table.nodes[id] {
@@ -298,7 +436,7 @@ impl TreeCheck {
             }
             Node::Branch(b) => {
                 for (slot, &child) in b.children.iter().enumerate() {
-                    self.visit(table, bytes, child, id, depth + 1)?;
+                    self.visit(table, pager, child, id, depth + 1)?;
                     if slot < b.keys.len() && Some(b.keys[slot]) != self.previous_key {
                         return Err(invalid("incorrect separator key"));
                     }
