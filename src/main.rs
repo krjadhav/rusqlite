@@ -1,10 +1,5 @@
-mod format;
-mod page;
-mod pager;
-mod table;
-use table::Table;
-mod statement;
-use statement::{Statement, prepare};
+use rusqlite_engine::statement::{Statement, prepare};
+use rusqlite_engine::{format, page, pager, table::Table};
 use std::io::{self, BufRead, Write};
 
 fn run(
